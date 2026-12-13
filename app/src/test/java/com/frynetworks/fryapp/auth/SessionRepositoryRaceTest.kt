@@ -122,4 +122,46 @@ class SessionRepositoryRaceTest {
 
         assertEquals(SessionState.SignedOut, state)
     }
+
+    @Test
+    fun `clear racing with markSignedIn never leaves split-brain SignedIn state with cleared store`() = runTest {
+        val enteredSave = java.util.concurrent.CountDownLatch(1)
+        val jar = seedJar()
+        val store = object : SessionStore {
+            @Volatile var profile: SessionProfile? = SessionProfile("ADDR_A")
+            override fun load(): SessionProfile? = profile
+            override fun save(profile: SessionProfile?) {
+                if (profile != null) {
+                    enteredSave.countDown()
+                    // Hold inside save briefly so concurrent clear() races between store.save and _state.value update.
+                    Thread.sleep(80)
+                }
+                this.profile = profile
+            }
+        }
+        val repo = SessionRepository(
+            api = fakeApi { JsonParser.parseString("""{"user":{"address":"ADDR_A"},"deviceFingerprint":"fp1"}""").asJsonObject },
+            jar = jar,
+            store = store,
+        )
+
+        var clearThread: Thread? = null
+        val restoreThread = Thread {
+            kotlinx.coroutines.runBlocking { repo.restore() }
+        }
+        clearThread = Thread {
+            assertTrue("restore never reached store.save", enteredSave.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            repo.clear()
+        }
+        restoreThread.start()
+        clearThread.start()
+        restoreThread.join(5_000)
+        clearThread.join(5_000)
+
+        // Because clear() ran after restore() began saving, the lock must serialize them so
+        // clear() wins cleanly rather than restore() overwriting _state back to SignedIn.
+        assertEquals("split-brain state: jar/store cleared while state reverted to SignedIn", SessionState.SignedOut, repo.state.value)
+        assertEquals(null, store.profile)
+        assertTrue(!jar.hasSessionCookie())
+    }
 }

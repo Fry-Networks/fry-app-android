@@ -113,4 +113,89 @@ class BleProvisionerRaceTest {
         assertNotNull("flow should terminate cleanly when connectGatt returns null", events)
         assertEquals(1, events!!.filterIsInstance<ProvisionEvent.Failed>().size)
     }
+
+    @Test
+    fun `stale disconnect from retired GATT after status-133 retry does not abort healthy retry connection`() = runTest {
+        val board = FakeGattBoard(backgroundScope, boardKey, statusJson = null, mtuGranted = true)
+        every { board.gatt.discoverServices() } answers {
+            board.callback.onServicesDiscovered(board.gatt, BluetoothGatt.GATT_SUCCESS)
+            true
+        }
+        val retiredGatt = mockk<BluetoothGatt>(relaxed = true)
+        val manager = board.context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val device = manager.adapter.getRemoteDevice("AA:BB:CC:DD:EE:FF")
+        var attempts = 0
+        every { device.connectGatt(any(), any(), any(), any()) } answers {
+            attempts++
+            val cb = thirdArg<android.bluetooth.BluetoothGattCallback>()
+            board.callback = cb
+            if (attempts == 1) {
+                // First connectGatt fails with transient GATT status 133 on retiredGatt.
+                cb.onConnectionStateChange(retiredGatt, 133, BluetoothProfile.STATE_DISCONNECTED)
+                retiredGatt
+            } else {
+                // Second connectGatt succeeds on board.gatt; then a stale disconnect arrives for retiredGatt!
+                cb.onConnectionStateChange(board.gatt, BluetoothGatt.GATT_SUCCESS, BluetoothProfile.STATE_CONNECTED)
+                cb.onConnectionStateChange(retiredGatt, 19, BluetoothProfile.STATE_DISCONNECTED)
+                board.gatt
+            }
+        }
+
+        val events = withTimeoutOrNull(20_000) {
+            BleProvisioner(board.context).provision("AA:BB:CC:DD:EE:FF", "lab", "pass", wallet).toList()
+        }
+
+        assertNotNull("provision flow should complete after status-133 retry", events)
+        assertEquals(2, attempts)
+        assertTrue("expected Connected after retry, got $events", events!!.any { it is ProvisionEvent.StatusUpdate && it.status.state == ProvState.CONNECTED })
+        assertFalse("stale retiredGatt disconnect must not emit Failed: $events", events.any { it is ProvisionEvent.Failed })
+    }
+
+    @Test
+    fun `late callback from first session after stale-bond retry is dropped`() = runTest {
+        val board = FakeGattBoard(backgroundScope, boardKey, statusJson = null, mtuGranted = true)
+        every { board.gatt.discoverServices() } answers {
+            board.callback.onServicesDiscovered(board.gatt, BluetoothGatt.GATT_SUCCESS)
+            true
+        }
+        board.bondState = BluetoothDevice.BOND_BONDED
+        board.staleBond = true
+        val firstGatt = mockk<BluetoothGatt>(relaxed = true)
+        val manager = board.context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val device = manager.adapter.getRemoteDevice("AA:BB:CC:DD:EE:FF")
+        var firstCallback: android.bluetooth.BluetoothGattCallback? = null
+        var attempts = 0
+        every { device.connectGatt(any(), any(), any(), any()) } answers {
+            attempts++
+            val cb = thirdArg<android.bluetooth.BluetoothGattCallback>()
+            board.callback = cb
+            if (attempts == 1) {
+                firstCallback = cb
+                // First session drops bond and fails with status 22.
+                board.bondState = BluetoothDevice.BOND_NONE
+                cb.onConnectionStateChange(firstGatt, 22, BluetoothProfile.STATE_DISCONNECTED)
+                firstGatt
+            } else {
+                // Retry session starts; now a late bogus ERROR status notification fires on firstCallback!
+                val errChar = mockk<BluetoothGattCharacteristic>(relaxed = true)
+                every { errChar.uuid } returns FryGattContract.CHAR_STATUS
+                every { errChar.value } returns byteArrayOf(4, 2) // ProvState.ERROR
+                firstCallback?.onCharacteristicChanged(firstGatt, errChar)
+                cb.onConnectionStateChange(board.gatt, BluetoothGatt.GATT_SUCCESS, BluetoothProfile.STATE_CONNECTED)
+                board.gatt
+            }
+        }
+
+        val events = withTimeoutOrNull(20_000) {
+            BleProvisioner(board.context).provision("AA:BB:CC:DD:EE:FF", "lab", "pass", wallet).toList()
+        }
+
+        assertNotNull("retry session should complete cleanly", events)
+        assertEquals(2, attempts)
+        assertTrue("expected Connected from retry session, got $events", events!!.any { it is ProvisionEvent.StatusUpdate && it.status.state == ProvState.CONNECTED })
+        assertFalse(
+            "late ERROR notification from retired first session must not leak into retry flow: $events",
+            events.any { it is ProvisionEvent.StatusUpdate && it.status.state == ProvState.ERROR },
+        )
+    }
 }

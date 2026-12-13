@@ -5,7 +5,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.concurrent.atomic.AtomicLong
 
 enum class SignInStep {
     ConnectingWallet, CheckingUser, BuildingProof, AwaitingSignature, Authenticating, BindingDevice, Verifying,
@@ -27,11 +26,12 @@ class SessionRepository(
     private val jar: PersistentCookieJar,
     private val store: SessionStore,
 ) {
+    private val stateLock = Any()
     private val _state = MutableStateFlow<SessionState>(initialState())
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
-    /** Monotonic state epoch so an in-flight [restore] never overwrites a concurrent sign-in or sign-out. */
-    private val generation = AtomicLong(0)
+    /** Monotonic state epoch (guarded by [stateLock]) so an in-flight [restore] never overwrites a concurrent sign-in or sign-out. */
+    private var generation = 0L
 
     private fun initialState(): SessionState {
         val profile = store.load()
@@ -41,25 +41,29 @@ class SessionRepository(
     val signedInAddress: String?
         get() = (_state.value as? SessionState.SignedIn)?.profile?.address
 
-    fun setStep(step: SignInStep) {
-        generation.incrementAndGet()
+    fun setStep(step: SignInStep) = synchronized(stateLock) {
+        generation++
         _state.value = SessionState.SigningIn(step)
     }
 
-    fun markSignedIn(profile: SessionProfile, fingerprintBound: Boolean) {
-        generation.incrementAndGet()
+    fun markSignedIn(profile: SessionProfile, fingerprintBound: Boolean) = synchronized(stateLock) {
+        generation++
         store.save(profile)
         _state.value = SessionState.SignedIn(profile, fingerprintBound)
     }
 
-    fun markSignedOut() {
-        generation.incrementAndGet()
+    fun markSignedOut() = synchronized(stateLock) {
+        generation++
         _state.value = SessionState.SignedOut
     }
 
     /** Forget everything local: cookies, profile, state. Does not call the server. */
-    fun clear() {
-        generation.incrementAndGet()
+    fun clear() = synchronized(stateLock) {
+        clearLocked()
+    }
+
+    private fun clearLocked() {
+        generation++
         jar.clear()
         store.save(null)
         _state.value = SessionState.SignedOut
@@ -67,10 +71,12 @@ class SessionRepository(
 
     /** Re-validates a remembered session against the dashboard; purges it when the server says `{}`. */
     suspend fun restore(): SessionState {
-        val epoch = generation.get()
-        if (!jar.hasSessionCookie()) {
-            if (generation.get() == epoch && _state.value !is SessionState.SigningIn) clear()
-            return _state.value
+        val epoch = synchronized(stateLock) {
+            if (!jar.hasSessionCookie()) {
+                if (_state.value !is SessionState.SigningIn) clearLocked()
+                return _state.value
+            }
+            generation
         }
         val session = try {
             api.session()
@@ -79,19 +85,22 @@ class SessionRepository(
         } catch (e: Exception) {
             return _state.value
         }
-        // A concurrent sign-in, sign-out or clear happened while api.session() was in flight: drop the stale reply.
-        if (generation.get() != epoch) return _state.value
         val user = session.get("user")?.takeIf { it.isJsonObject }?.asJsonObject
         val address = user?.get("address")?.takeIf { it.isJsonPrimitive }?.asString
-        if (address.isNullOrBlank()) {
-            if (generation.get() == epoch && _state.value !is SessionState.SigningIn) clear()
-            return _state.value
-        }
-        val remembered = store.load()
         val fingerprint = session.get("deviceFingerprint")?.takeIf { it.isJsonPrimitive }?.asString
-        val profile = (remembered ?: SessionProfile(address)).copy(address = address, fingerprint = fingerprint ?: remembered?.fingerprint)
-        if (generation.get() != epoch) return _state.value
-        markSignedIn(profile, fingerprint != null)
-        return _state.value
+        return synchronized(stateLock) {
+            // A concurrent sign-in, sign-out or clear happened while api.session() was in flight: drop the stale reply.
+            if (generation != epoch) return@synchronized _state.value
+            if (address.isNullOrBlank()) {
+                if (_state.value !is SessionState.SigningIn) clearLocked()
+                return@synchronized _state.value
+            }
+            val remembered = store.load()
+            val profile = (remembered ?: SessionProfile(address)).copy(address = address, fingerprint = fingerprint ?: remembered?.fingerprint)
+            generation++
+            store.save(profile)
+            _state.value = SessionState.SignedIn(profile, fingerprint != null)
+            _state.value
+        }
     }
 }
