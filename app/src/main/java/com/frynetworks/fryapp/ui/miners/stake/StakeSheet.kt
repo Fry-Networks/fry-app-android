@@ -141,7 +141,7 @@ fun StakeSheetContent(
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = onOptIn,
-                    enabled = state.pendingSummary == null,
+                    enabled = !state.optingIn && state.pendingSummary == null,
                     modifier = Modifier.fillMaxWidth().testTag("stake_optin").semantics { contentDescription = "Opt in to stake asset" },
                 ) { Text("Opt in") }
             }

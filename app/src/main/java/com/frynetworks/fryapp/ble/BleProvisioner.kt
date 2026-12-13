@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
@@ -258,6 +259,7 @@ class BleProvisioner @Inject constructor(
                 session.close()
             }
 
+            close()
             awaitClose {
                 first.close()
                 session.close()
@@ -269,14 +271,15 @@ class BleProvisioner @Inject constructor(
         private val device: BluetoothDevice,
         private val emit: (ProvisionEvent) -> Unit,
     ) {
-        private lateinit var gatt: BluetoothGatt
-        private var connectResult = CompletableDeferred<GattOpResult<Unit>>()
-        private var servicesResult: CompletableDeferred<GattOpResult<Unit>>? = null
-        private var mtuResult: CompletableDeferred<GattOpResult<Unit>>? = null
-        private var reliableWriteResult: CompletableDeferred<GattOpResult<Unit>>? = null
+        private var gatt: BluetoothGatt? = null
+        @Volatile private var connectResult = CompletableDeferred<GattOpResult<Unit>>()
+        @Volatile private var servicesResult: CompletableDeferred<GattOpResult<Unit>>? = null
+        @Volatile private var mtuResult: CompletableDeferred<GattOpResult<Unit>>? = null
+        @Volatile private var reliableWriteResult: CompletableDeferred<GattOpResult<Unit>>? = null
 
         /** Set once the wallet write (the commit) succeeded; a disconnect after it is a handoff. */
         @Volatile private var committed = false
+        @Volatile private var pendingWalletLongWrite = false
         @Volatile private var lastState: ProvState? = null
 
         /** Set while the board's verdict on a `09` write is awaited (PROTOCOL.md 11.9). */
@@ -287,12 +290,12 @@ class BleProvisioner @Inject constructor(
          * what we are still on if the peripheral refuses our request. Usable payload per single
          * ATT write is MTU minus the 3-byte opcode+handle header.
          */
-        private var negotiatedMtu: Int = FryGattContract.DEFAULT_ATT_MTU
-        private val readResults = HashMap<UUID, CompletableDeferred<GattOpResult<ByteArray>>>()
-        private val writeResults = HashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
-        private val descriptorResults = HashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
+        @Volatile private var negotiatedMtu: Int = FryGattContract.DEFAULT_ATT_MTU
+        private val readResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<ByteArray>>>()
+        private val writeResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
+        private val descriptorResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
         private val terminal = CompletableDeferred<Unit>()
-        private var connectCompleted = false
+        @Volatile private var connectCompleted = false
 
         private val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -303,8 +306,9 @@ class BleProvisioner @Inject constructor(
                     if (!connectResult.isCompleted) {
                         connectResult.complete(GattOpResult(status, null))
                     } else if (connectCompleted) {
-                        emit(if (committed) ProvisionEvent.Handoff else ProvisionEvent.Failed("GATT disconnected: status=$status"))
-                        if (!terminal.isCompleted) terminal.complete(Unit)
+                        if (terminal.complete(Unit)) {
+                            emit(if (committed) ProvisionEvent.Handoff else ProvisionEvent.Failed("GATT disconnected: status=$status"))
+                        }
                     }
                 }
             }
@@ -334,10 +338,16 @@ class BleProvisioner @Inject constructor(
             }
 
             override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (characteristic.uuid == FryGattContract.CHAR_WALLET && status == BluetoothGatt.GATT_SUCCESS && !pendingWalletLongWrite) {
+                    committed = true
+                }
                 writeResults.remove(characteristic.uuid)?.complete(GattOpResult(status, Unit))
             }
 
             override fun onReliableWriteCompleted(g: BluetoothGatt, status: Int) {
+                if (pendingWalletLongWrite && status == BluetoothGatt.GATT_SUCCESS) {
+                    committed = true
+                }
                 reliableWriteResult?.let { if (!it.isCompleted) it.complete(GattOpResult(status, Unit)) }
             }
 
@@ -387,7 +397,7 @@ class BleProvisioner @Inject constructor(
             var connectOutcome = connectOnce()
             if (connectOutcome.status == GATT_ERROR_133) {
                 Log.w(TAG, "connectGatt status 133, retrying once")
-                runCatching { gatt.close() }
+                runCatching { gatt?.close() }
                 delay(LINK_SETTLE_MS)
                 connectResult = CompletableDeferred()
                 connectOutcome = connectOnce()
@@ -404,7 +414,7 @@ class BleProvisioner @Inject constructor(
             val discovered = withRetry133 {
                 val deferred = CompletableDeferred<GattOpResult<Unit>>()
                 servicesResult = deferred
-                gatt.discoverServices()
+                gatt?.discoverServices()
                 awaitOp(deferred)
             }
             if (discovered.status != BluetoothGatt.GATT_SUCCESS) {
@@ -416,7 +426,7 @@ class BleProvisioner @Inject constructor(
             withRetry133 {
                 val deferred = CompletableDeferred<GattOpResult<Unit>>()
                 mtuResult = deferred
-                if (!gatt.requestMtu(FryGattContract.REQUESTED_MTU)) {
+                if (gatt?.requestMtu(FryGattContract.REQUESTED_MTU) != true) {
                     deferred.complete(GattOpResult(GATT_CALL_REJECTED, null))
                 }
                 awaitOp(deferred)
@@ -471,7 +481,7 @@ class BleProvisioner @Inject constructor(
             // The board accepts ON only on an encrypted link (OFF on any), so ON goes out after the
             // pairing above, or after one of its own when there was no key step to pair for.
             if (olostepOptIn != null &&
-                gatt.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(FryGattContract.CHAR_OLOSTEP_OPT_IN) != null
+                gatt?.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(FryGattContract.CHAR_OLOSTEP_OPT_IN) != null
             ) {
                 var send = true
                 if (olostepOptIn && keySteps.isEmpty()) {
@@ -515,7 +525,9 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun connectOnce(): GattOpResult<Unit> {
-            gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            val connected = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+                ?: return GattOpResult(GATT_CALL_REJECTED, null)
+            gatt = connected
             return withTimeoutOrNull(OP_TIMEOUT_MS) { connectResult.await() } ?: GattOpResult(GATT_TIMEOUT, null)
         }
 
@@ -535,16 +547,21 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun readChar(uuid: UUID): ByteArray? {
-            val characteristic = gatt.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return null
+            val g = gatt ?: return null
+            val characteristic = g.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return null
             return opMutex.withLock {
                 suspend fun attempt(): GattOpResult<ByteArray> {
                     val deferred = CompletableDeferred<GattOpResult<ByteArray>>()
                     readResults[uuid] = deferred
-                    if (!gatt.readCharacteristic(characteristic)) {
-                        readResults.remove(uuid)
+                    if (!g.readCharacteristic(characteristic)) {
+                        readResults.remove(uuid, deferred)
                         return GattOpResult(GATT_CALL_REJECTED, null)
                     }
-                    return withTimeoutOrNull(OP_TIMEOUT_MS) { deferred.await() } ?: GattOpResult(GATT_TIMEOUT, null)
+                    return try {
+                        withTimeoutOrNull(OP_TIMEOUT_MS) { deferred.await() } ?: GattOpResult(GATT_TIMEOUT, null)
+                    } finally {
+                        readResults.remove(uuid, deferred)
+                    }
                 }
                 var result = attempt()
                 if (result.status == GATT_ERROR_133) {
@@ -557,7 +574,8 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun writeChar(uuid: UUID, value: ByteArray): Boolean {
-            val characteristic = gatt.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return false
+            val g = gatt ?: return false
+            val characteristic = g.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return false
             // A single ATT Write Request carries at most MTU-3 bytes. Android does not promise to
             // fragment an oversized value for us, so if the peripheral refused our MTU bump the
             // 58-byte wallet would go out truncated -- silently writing a different address than
@@ -568,14 +586,14 @@ class BleProvisioner @Inject constructor(
                     TAG,
                     "payload ${value.size}B exceeds MTU $negotiatedMtu; using prepared write",
                 )
-                return writeCharLong(characteristic, uuid, value)
+                return writeCharLong(g, characteristic, uuid, value)
             }
             return opMutex.withLock {
                 suspend fun attempt(): GattOpResult<Unit> {
                     val deferred = CompletableDeferred<GattOpResult<Unit>>()
                     writeResults[uuid] = deferred
                     val issued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        gatt.writeCharacteristic(
+                        g.writeCharacteristic(
                             characteristic,
                             value,
                             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
@@ -585,14 +603,18 @@ class BleProvisioner @Inject constructor(
                         run {
                             characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                             characteristic.value = value
-                            gatt.writeCharacteristic(characteristic)
+                            g.writeCharacteristic(characteristic)
                         }
                     }
                     if (!issued) {
-                        writeResults.remove(uuid)
+                        writeResults.remove(uuid, deferred)
                         return GattOpResult(GATT_CALL_REJECTED, null)
                     }
-                    return withTimeoutOrNull(writeTimeoutMs(uuid)) { deferred.await() } ?: GattOpResult(GATT_TIMEOUT, null)
+                    return try {
+                        withTimeoutOrNull(writeTimeoutMs(uuid)) { deferred.await() } ?: GattOpResult(GATT_TIMEOUT, null)
+                    } finally {
+                        writeResults.remove(uuid, deferred)
+                    }
                 }
                 var result = retryWhileBusy({ it.status }) { attempt() }
                 if (result.status == GATT_ERROR_133) {
@@ -611,81 +633,96 @@ class BleProvisioner @Inject constructor(
          */
         @SuppressLint("MissingPermission")
         private suspend fun writeCharLong(
+            g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             uuid: UUID,
             value: ByteArray,
         ): Boolean = opMutex.withLock {
-            if (!gatt.beginReliableWrite()) {
-                Log.w(TAG, "beginReliableWrite rejected")
-                return@withLock false
-            }
-            val deferred = CompletableDeferred<GattOpResult<Unit>>()
-            writeResults[uuid] = deferred
-            val issued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeCharacteristic(
-                    characteristic,
-                    value,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-                ) == BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                run {
-                    characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    characteristic.value = value
-                    gatt.writeCharacteristic(characteristic)
+            pendingWalletLongWrite = (uuid == FryGattContract.CHAR_WALLET)
+            try {
+                if (!g.beginReliableWrite()) {
+                    Log.w(TAG, "beginReliableWrite rejected")
+                    return@withLock false
                 }
-            }
-            if (!issued) {
-                writeResults.remove(uuid)
-                gatt.abortReliableWrite()
-                return@withLock false
-            }
-            val result = withTimeoutOrNull(writeTimeoutMs(uuid)) { deferred.await() }
-                ?: GattOpResult(GATT_TIMEOUT, null)
-            if (result.status != BluetoothGatt.GATT_SUCCESS) {
-                gatt.abortReliableWrite()
-                return@withLock false
-            }
-            // executeReliableWrite completes via onReliableWriteCompleted; a false return means
-            // the stack would not even start it. Wait for that completion: returning early let
-            // the next write start while the execute was still in flight, and Android refused it.
-            val executed = CompletableDeferred<GattOpResult<Unit>>()
-            reliableWriteResult = executed
-            if (!gatt.executeReliableWrite()) {
+                val deferred = CompletableDeferred<GattOpResult<Unit>>()
+                writeResults[uuid] = deferred
+                val issued = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeCharacteristic(
+                        characteristic,
+                        value,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                    ) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    run {
+                        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        characteristic.value = value
+                        g.writeCharacteristic(characteristic)
+                    }
+                }
+                if (!issued) {
+                    writeResults.remove(uuid, deferred)
+                    g.abortReliableWrite()
+                    return@withLock false
+                }
+                val result = try {
+                    withTimeoutOrNull(writeTimeoutMs(uuid)) { deferred.await() }
+                        ?: GattOpResult(GATT_TIMEOUT, null)
+                } finally {
+                    writeResults.remove(uuid, deferred)
+                }
+                if (result.status != BluetoothGatt.GATT_SUCCESS) {
+                    g.abortReliableWrite()
+                    return@withLock false
+                }
+                // executeReliableWrite completes via onReliableWriteCompleted; a false return means
+                // the stack would not even start it. Wait for that completion: returning early let
+                // the next write start while the execute was still in flight, and Android refused it.
+                val executed = CompletableDeferred<GattOpResult<Unit>>()
+                reliableWriteResult = executed
+                if (!g.executeReliableWrite()) {
+                    reliableWriteResult = null
+                    g.abortReliableWrite()
+                    return@withLock false
+                }
+                val completion = withTimeoutOrNull(writeTimeoutMs(uuid)) { executed.await() } ?: GattOpResult(GATT_TIMEOUT, null)
                 reliableWriteResult = null
-                gatt.abortReliableWrite()
-                return@withLock false
+                completion.status == BluetoothGatt.GATT_SUCCESS
+            } finally {
+                pendingWalletLongWrite = false
             }
-            val completion = withTimeoutOrNull(writeTimeoutMs(uuid)) { executed.await() } ?: GattOpResult(GATT_TIMEOUT, null)
-            reliableWriteResult = null
-            completion.status == BluetoothGatt.GATT_SUCCESS
         }
 
         @SuppressLint("MissingPermission")
         private suspend fun enableStatusNotifications() {
-            val characteristic = gatt.getService(FryGattContract.SERVICE_FRY)
+            val g = gatt ?: return
+            val characteristic = g.getService(FryGattContract.SERVICE_FRY)
                 ?.getCharacteristic(FryGattContract.CHAR_STATUS) ?: return
             val cccd = characteristic.getDescriptor(FryGattContract.CCCD) ?: return
             opMutex.withLock {
-                gatt.setCharacteristicNotification(characteristic, true)
+                g.setCharacteristicNotification(characteristic, true)
                 val deferred = CompletableDeferred<GattOpResult<Unit>>()
                 descriptorResults[characteristic.uuid] = deferred
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 } else {
                     @Suppress("DEPRECATION")
                     run {
                         cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        gatt.writeDescriptor(cccd)
+                        g.writeDescriptor(cccd)
                     }
                 }
-                withTimeoutOrNull(OP_TIMEOUT_MS) { deferred.await() }
+                try {
+                    withTimeoutOrNull(OP_TIMEOUT_MS) { deferred.await() }
+                } finally {
+                    descriptorResults.remove(characteristic.uuid, deferred)
+                }
             }
         }
 
         @SuppressLint("MissingPermission")
         fun close() {
-            runCatching { gatt.close() }
+            runCatching { gatt?.close() }
         }
     }
 

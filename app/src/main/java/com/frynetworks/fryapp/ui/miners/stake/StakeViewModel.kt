@@ -129,6 +129,7 @@ data class StakeUiState(
     val plan: StakeState.Ready? = null,
     val connected: Boolean = false,
     val connecting: Boolean = false,
+    val optingIn: Boolean = false,
     val needsReconnect: Boolean = false,
     val pendingSummary: TxnSummary? = null,
     val lastWalletUri: String? = null,
@@ -138,8 +139,8 @@ data class StakeUiState(
 ) {
     val canConfirm: Boolean get() = state is StakeState.Ready
     val canCancel: Boolean
-        get() = state == null || state is StakeState.Loading || state is StakeState.Ready || state is StakeState.OptInRequired ||
-            state is StakeState.Failed || state is StakeState.Done
+        get() = !optingIn && (state == null || state is StakeState.Loading || state is StakeState.Ready || state is StakeState.OptInRequired ||
+            state is StakeState.Failed || state is StakeState.Done)
     val awaitingWallet: Boolean get() = state is StakeState.AwaitingSignature || (state is StakeState.OptInRequired && pendingSummary != null)
     val errorCopy: String?
         get() = (state as? StakeState.Failed)?.let { ErrorCopy.forCode(it.code, it.message) }
@@ -289,7 +290,8 @@ class StakeViewModel(
 
     /** `stake_optin`. */
     fun optIn() {
-        if (ui.value.state !is StakeState.OptInRequired) return
+        if (ui.value.state !is StakeState.OptInRequired || ui.value.optingIn) return
+        ui.update { it.copy(optingIn = true) }
         job?.cancel()
         job = viewModelScope.launch { holdingInstalls { runOptIn() } }
     }
@@ -442,8 +444,14 @@ class StakeViewModel(
     }
 
     private suspend fun runOptIn() {
-        val plan = ui.value.plan ?: return
-        val address = address() ?: return
+        val plan = ui.value.plan ?: run {
+            ui.update { it.copy(optingIn = false) }
+            return
+        }
+        val address = address() ?: run {
+            ui.update { it.copy(optingIn = false) }
+            return
+        }
         var recorded: PendingTransfer? = null
         try {
             // An opt-in that may already be on the network is settled first, never sent a second time.
@@ -480,6 +488,7 @@ class StakeViewModel(
                 dispatch(StakeEvent.PrecheckFailed("INSUFFICIENT_BALANCE", ErrorCopy.forCode("INSUFFICIENT_BALANCE")))
                 return
             }
+            ui.update { it.copy(optingIn = false) }
             runPrecheckAndStake(plan)
         } catch (e: CancellationException) {
             throw e
@@ -504,6 +513,8 @@ class StakeViewModel(
             clearSummary()
             val r = recorded
             if (r != null && r.txId == null) failDirect(CODE_TXN_PENDING, UNKNOWN_OPTIN_MESSAGE) else failDirect(e)
+        } finally {
+            ui.update { it.copy(optingIn = false) }
         }
     }
 
