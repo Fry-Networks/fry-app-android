@@ -10,6 +10,7 @@ import com.frynetworks.fryapp.data.SettingsRepository
 import com.frynetworks.fryapp.data.dashboard.repo.MinerRepository
 import com.frynetworks.fryapp.data.dashboard.repo.RewardsRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,10 +61,18 @@ class SettingsViewModel @Inject constructor(
         if (_account.value.busy) return
         _account.update { it.copy(busy = true) }
         viewModelScope.launch {
-            signOut.signOut()
-            runCatching { miners.clearCache() }
-            runCatching { rewards.clearCache() }
-            _account.update { it.copy(busy = false, message = "Signed out.") }
+            var message = "Signed out."
+            try {
+                signOut.signOut()
+                runCatching { miners.clearCache() }
+                runCatching { rewards.clearCache() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.message ?: "Could not complete sign-out."
+            } finally {
+                _account.update { it.copy(busy = false, message = message) }
+            }
         }
     }
 
@@ -72,7 +81,15 @@ class SettingsViewModel @Inject constructor(
         if (_account.value.busy) return
         _account.update { it.copy(busy = true) }
         viewModelScope.launch {
-            val bound = binder.rebind()
+            val bound = try {
+                binder.rebind()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            } finally {
+                _account.update { it.copy(busy = false) }
+            }
             _account.update {
                 it.copy(busy = false, message = if (bound) "Device re-bound to your session." else "Could not re-bind this device. Try signing in again.")
             }

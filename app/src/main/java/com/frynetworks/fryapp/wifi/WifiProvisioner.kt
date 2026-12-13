@@ -203,7 +203,7 @@ class WifiProvisioner @Inject constructor(
                 .setNetworkSpecifier(specifier)
                 .build()
 
-            var settled = false
+            val settled = java.util.concurrent.atomic.AtomicBoolean(false)
             val apLost = java.util.concurrent.atomic.AtomicBoolean(false)
             val networkDeferred = CompletableDeferred<Network?>()
             val callback = object : ConnectivityManager.NetworkCallback() {
@@ -212,15 +212,13 @@ class WifiProvisioner @Inject constructor(
                 }
 
                 override fun onAvailable(network: Network) {
-                    if (!settled) {
-                        settled = true
+                    if (settled.compareAndSet(false, true)) {
                         networkDeferred.complete(network)
                     }
                 }
 
                 override fun onUnavailable() {
-                    if (!settled) {
-                        settled = true
+                    if (settled.compareAndSet(false, true)) {
                         networkDeferred.complete(null)
                     }
                 }
@@ -244,6 +242,7 @@ class WifiProvisioner @Inject constructor(
             // registered, leaving the process steered at an internet-less network. That is exactly
             // the failure this class documents itself as avoiding. Repeated leaks also count
             // against the per-UID NetworkRequest cap.
+            var httpClient: OkHttpClient? = null
             try {
 
             val network = withTimeoutOrNull(JOIN_TIMEOUT_MS.toLong() + 1_000) { networkDeferred.await() }
@@ -259,13 +258,14 @@ class WifiProvisioner @Inject constructor(
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(10, TimeUnit.SECONDS)
                 .build()
+            httpClient = client
             val gson = Gson()
 
             val info = try {
                 val req = Request.Builder().url("http://$SOFTAP_IP/info").build()
                 val (code, body) = client.newCall(req).awaitBody()
                 if (code !in 200..299) error("GET /info failed: HTTP $code")
-                gson.fromJson(body, SoftApInfo::class.java)
+                gson.fromJson(body, SoftApInfo::class.java) ?: error("Empty /info response")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -347,6 +347,10 @@ class WifiProvisioner @Inject constructor(
             close()
             awaitClose { unregisterOnce() }
             } finally {
+                httpClient?.let {
+                    it.dispatcher.executorService.shutdown()
+                    it.connectionPool.evictAll()
+                }
                 unregisterOnce()
             }
         }.flowOn(Dispatchers.IO)

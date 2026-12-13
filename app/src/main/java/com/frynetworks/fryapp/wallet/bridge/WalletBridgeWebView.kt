@@ -31,8 +31,8 @@ import com.frynetworks.fryapp.wallet.WalletVendor
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,7 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URI
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -70,6 +70,7 @@ class WalletBridgeWebView @Inject constructor(
     private val _events = MutableSharedFlow<BridgeEvent>(extraBufferCapacity = 32)
     override val events: Flow<BridgeEvent> = _events
 
+    private val stateLock = Any()
     @Volatile private var webView: WebView? = null
     @Volatile private var ready = CompletableDeferred<Unit>()
     @Volatile private var initialized = false
@@ -144,18 +145,23 @@ class WalletBridgeWebView @Inject constructor(
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                Log.w(TAG, "bridge resource error ${error.errorCode} ${error.description} for ${request.url}")
+                val loggedUrl = sanitizeUrlForLog(request.url?.toString(), BuildConfig.DEBUG)
+                Log.w(TAG, "bridge resource error ${error.errorCode} ${error.description} for $loggedUrl")
             }
         }
         wv.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
-                Log.i(TAG, "console[${consoleMessage.messageLevel()}] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})")
+                if (BuildConfig.DEBUG) {
+                    Log.i(TAG, "console[${consoleMessage.messageLevel()}] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})")
+                }
                 return true
             }
         }
         wv.addJavascriptInterface(NativeInterface(), "FryNative")
+        synchronized(stateLock) {
+            webView = wv
+        }
         wv.loadUrl(BRIDGE_URL)
-        webView = wv
         return wv
     }
 
@@ -163,16 +169,18 @@ class WalletBridgeWebView @Inject constructor(
         (dead.parent as? ViewGroup)?.removeView(dead)
         runCatching { dead.destroy() }
         // A late callback for an older view must not tear down the newer one that replaced it.
-        val current = webView
-        if (current != null && dead !== current) return
-        webView = null
-        initialized = false
-        resets++
+        val old = synchronized(stateLock) {
+            val current = webView
+            if (current != null && dead !== current) return
+            webView = null
+            initialized = false
+            resets++
+            val prevReady = ready
+            ready = CompletableDeferred()
+            prevReady
+        }
         val boom = BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge was reset")
-        pending.values.forEach { it.completeExceptionally(boom) }
-        pending.clear()
-        val old = ready
-        ready = CompletableDeferred()
+        pending.keys.toList().forEach { key -> pending.remove(key)?.completeExceptionally(boom) }
         // Callers parked on the old page fail now instead of waiting out the ready timeout.
         old.completeExceptionally(boom)
         scheduleReattach()
@@ -210,7 +218,10 @@ class WalletBridgeWebView @Inject constructor(
                 }
                 is BridgeMessage.Event -> {
                     if (m.event is BridgeEvent.Ready) {
-                        if (!ready.isCompleted) ready.complete(Unit)
+                        val target = synchronized(stateLock) {
+                            if (webView == null) null else ready
+                        }
+                        if (target != null && !target.isCompleted) target.complete(Unit)
                     }
                     if (m.event is BridgeEvent.OpenUri) launch(m.event, m.event.vendor ?: currentVendor)
                     else _events.tryEmit(m.event)
@@ -267,53 +278,99 @@ class WalletBridgeWebView @Inject constructor(
         Log.i(TAG, "wallet launch dropped: scheme=$scheme reason=$reason")
     }
 
-    private suspend fun ensureReady() {
-        if (webView == null) throw BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached")
-        try {
-            withTimeout(READY_TIMEOUT_MS) { ready.await() }
-        } catch (e: TimeoutCancellationException) {
-            throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet bridge did not become ready")
-        }
-        initMutex.withLock {
-            if (!initialized) {
-                val epoch = resets
-                // Failed, timed out or cancelled: the flag stays false, so the next call sends init again.
-                call("init", mapOf("algodServer" to DashboardConfig.ALGOD_URL, "stub" to stubMode), 15_000L, skipReady = true)
+    private suspend fun ensureReady(): Int {
+        awaitPageReady()
+        return initMutex.withLock {
+            synchronized(stateLock) {
+                if (initialized) return@withLock resets
+            }
+            // Re-check readiness inside the lock in case a renderer crash replaced the WebView
+            // while we waited to acquire initMutex.
+            awaitPageReady()
+            val epoch = synchronized(stateLock) {
+                if (initialized) return@withLock resets
+                resets
+            }
+            // Failed, timed out or cancelled: the flag stays false, so the next call sends init again.
+            call(
+                "init",
+                mapOf("algodServer" to DashboardConfig.ALGOD_URL, "stub" to stubMode),
+                15_000L,
+                skipReady = true,
+                expectedEpoch = epoch,
+            )
+            synchronized(stateLock) {
                 if (resets == epoch) initialized = true
+                epoch
             }
         }
     }
 
-    private suspend fun call(method: String, params: Map<String, Any?>, timeoutMs: Long, skipReady: Boolean = false): JsonObject {
-        if (!skipReady) ensureReady()
-        val id = UUID.randomUUID().toString()
-        val deferred = CompletableDeferred<JsonObject?>()
-        pending[id] = deferred
-        if (method == "signTxns") signing += id
-        val script = BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(id, method, params))
-        mainHandler.post {
-            val wv = webView
-            if (wv == null) {
-                pending.remove(id)?.completeExceptionally(BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached"))
-            } else {
-                wv.evaluateJavascript(script, null)
-            }
+    private suspend fun awaitPageReady() {
+        val currentReady = synchronized(stateLock) {
+            if (webView == null) throw BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached")
+            ready
         }
+        withTimeoutOrNull(READY_TIMEOUT_MS) { currentReady.await() }
+            ?: throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet bridge did not become ready")
+    }
+
+    private suspend fun call(
+        method: String,
+        params: Map<String, Any?>,
+        timeoutMs: Long,
+        skipReady: Boolean = false,
+        expectedEpoch: Int? = null,
+    ): JsonObject {
+        val callEpoch = if (!skipReady) ensureReady() else expectedEpoch
+        val id = UUID.randomUUID().toString()
+        val script = BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(id, method, params))
+        val deferred = CompletableDeferred<JsonObject?>()
         return try {
-            withTimeout(timeoutMs) { deferred.await() } ?: JsonObject()
-        } catch (e: TimeoutCancellationException) {
-            pending.remove(id)
-            mainHandler.post { webView?.evaluateJavascript(BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(UUID.randomUUID().toString(), "cancel", mapOf("id" to id))), null) }
-            throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet did not answer in time ($method)")
+            pending[id] = deferred
+            if (method == "signTxns") signing += id
+            mainHandler.post {
+                val wv = synchronized(stateLock) {
+                    if (callEpoch != null && resets != callEpoch) null else webView
+                }
+                if (wv == null) {
+                    pending.remove(id, deferred)
+                    deferred.completeExceptionally(BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached"))
+                } else if (pending[id] === deferred) {
+                    wv.evaluateJavascript(script, null)
+                }
+            }
+            val result = withTimeoutOrNull(timeoutMs) { deferred.await() ?: JsonObject() }
+            if (result == null) {
+                cancelPendingOnPage(id, deferred)
+                throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet did not answer in time ($method)")
+            }
+            result
+        } catch (e: CancellationException) {
+            // Only connect/signTxns register cancellable timers in bridge.mjs; pending itself is always cleaned in finally.
+            if (method == "connect" || method == "signTxns") cancelPendingOnPage(id, deferred)
+            throw e
         } finally {
+            pending.remove(id, deferred)
             signing -= id
+        }
+    }
+
+    private fun cancelPendingOnPage(id: String, deferred: CompletableDeferred<JsonObject?>) {
+        if (pending.remove(id, deferred)) {
+            mainHandler.post {
+                webView?.evaluateJavascript(
+                    BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(UUID.randomUUID().toString(), "cancel", mapOf("id" to id))),
+                    null,
+                )
+            }
         }
     }
 
     override suspend fun connect(vendor: WalletVendor): WalletAccount {
         currentVendor = vendor
         val r = call("connect", mapOf("wallet" to vendor.id), CONNECT_TIMEOUT_MS)
-        val address = r.get("address")?.takeIf { !it.isJsonNull }?.asString
+        val address = r.get("address")?.takeIf { it.isJsonPrimitive }?.asString
             ?: throw BridgeException(BridgeErrorCode.NOT_CONNECTED, "The wallet returned no account")
         return WalletAccount(address, vendor)
     }
@@ -321,13 +378,20 @@ class WalletBridgeWebView @Inject constructor(
     override suspend fun reconnect(vendor: WalletVendor): WalletAccount? {
         currentVendor = vendor
         val r = call("reconnect", mapOf("wallet" to vendor.id), 15_000L)
-        val address = r.get("address")?.takeIf { !it.isJsonNull }?.asString ?: return null
+        val address = r.get("address")?.takeIf { it.isJsonPrimitive }?.asString ?: return null
         return WalletAccount(address, vendor)
     }
 
     override suspend fun disconnect() {
-        runCatching { call("disconnect", emptyMap(), 10_000L) }
-        currentVendor = null
+        try {
+            call("disconnect", emptyMap(), 10_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Best-effort wallet disconnect.
+        } finally {
+            currentVendor = null
+        }
     }
 
     override suspend fun buildPayment(sender: String, receiver: String, amountMicro: Long, noteUtf8: String?): String =
@@ -342,27 +406,39 @@ class WalletBridgeWebView @Inject constructor(
     override suspend fun signTxns(groups: List<List<TxnToSign>>): List<List<String?>> {
         val params = mapOf("groups" to groups.map { g -> g.map { mapOf("txnB64" to it.txnB64, "sign" to it.sign) } })
         val r = call("signTxns", params, SIGN_TIMEOUT_MS)
-        val arr = r.getAsJsonArray("signedB64") ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no signatures")
-        return arr.map { g -> g.asJsonArray.map { e -> if (e.isJsonNull) null else e.asString } }
+        val arr = r.get("signedB64")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no signatures")
+        return arr.map { g ->
+            val group = g.takeIf { it.isJsonArray }?.asJsonArray
+                ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned malformed signature group")
+            group.map { e ->
+                when {
+                    e.isJsonNull -> null
+                    e.isJsonPrimitive -> e.asString
+                    else -> throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned malformed signature entry")
+                }
+            }
+        }
     }
 
     override suspend fun submit(signedB64: List<String>, waitRounds: Int): List<String> {
         val r = call("submit", mapOf("signedB64" to signedB64, "waitRounds" to waitRounds), 90_000L)
-        return r.getAsJsonArray("txIds")?.map { it.asString } ?: emptyList()
+        val arr = r.get("txIds")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        return arr.mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString }
     }
 
     override suspend fun decodeTxn(txnB64: String): TxnSummary {
         val r = call("decodeTxn", mapOf("txnB64" to txnB64), 15_000L)
-        fun s(k: String) = r.get(k)?.takeIf { !it.isJsonNull }?.asString
-        fun l(k: String) = r.get(k)?.takeIf { !it.isJsonNull }?.asLong
+        fun s(k: String) = r.get(k)?.takeIf { it.isJsonPrimitive }?.asString
+        fun l(k: String) = r.get(k)?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asLong }.getOrNull() }
         return TxnSummary(s("type") ?: "unknown", s("sender"), s("receiver"), l("amount"), l("assetId"), s("note"), s("txId"))
     }
 
     /** Liveness probe used by tests and the account screen. */
-    suspend fun ping(): Boolean = call("ping", emptyMap(), 10_000L).get("ok")?.asBoolean == true
+    suspend fun ping(): Boolean = call("ping", emptyMap(), 10_000L).get("ok")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
 
     private fun JsonObject.txn(): String =
-        get("txnB64")?.takeIf { !it.isJsonNull }?.asString ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no transaction")
+        get("txnB64")?.takeIf { it.isJsonPrimitive }?.asString ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no transaction")
 
     companion object {
         private const val TAG = "FryBridge"
@@ -389,11 +465,22 @@ class WalletBridgeWebView @Inject constructor(
             "(function(){try{var s=JSON.parse(localStorage.getItem('walletconnect'));var p=s&&s.connected===true&&s.peerMeta;" +
                 "return p?{name:String(p.name||''),url:String(p.url||'')}:null}catch(e){return null}})()"
 
+        /** Strips query and fragment on non-debug builds so WalletConnect topics/params never reach logcat. */
+        internal fun sanitizeUrlForLog(rawUrl: String?, debug: Boolean): String {
+            if (rawUrl.isNullOrEmpty()) return ""
+            if (debug) return rawUrl
+            val parsed = runCatching { URI(rawUrl) }.getOrNull()
+            if (parsed != null && !parsed.isOpaque) {
+                return URI(parsed.scheme, parsed.rawAuthority, parsed.rawPath, null, null).toString()
+            }
+            return rawUrl.substringBefore('?').substringBefore('#')
+        }
+
         /** The wallet a session peer is: by its url's host, else by its name. */
         internal fun sessionVendor(peerJson: String?): WalletVendor? {
             val peer = runCatching { JsonParser.parseString(peerJson.orEmpty()).asJsonObject }.getOrNull() ?: return null
             val name = peer.get("name")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
-            val host = runCatching { URI(peer.get("url")?.asString.orEmpty()).host?.lowercase() }.getOrNull().orEmpty()
+            val host = runCatching { URI(peer.get("url")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()).host?.lowercase() }.getOrNull().orEmpty()
             fun hostIs(domain: String) = host == domain || host.endsWith(".$domain")
             return when {
                 hostIs("perawallet.app") || name.startsWith("Pera", ignoreCase = true) -> WalletVendor.PERA
