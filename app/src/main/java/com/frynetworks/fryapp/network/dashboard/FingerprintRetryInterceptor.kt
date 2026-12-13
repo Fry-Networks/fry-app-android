@@ -19,21 +19,35 @@ class FingerprintRetryInterceptor(
     private val minRebindIntervalMillis: Long = 5_000L,
 ) : Interceptor {
 
+    private val rebindLock = Any()
     @Volatile private var lastRebindAt = 0L
+    @Volatile private var lastRebindSucceeded = false
+    @Volatile private var rebindEpoch = 0L
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        val epochBefore = rebindEpoch
         val first = chain.proceed(request)
         val code = fingerprintCode(first) ?: return first
 
-        val now = System.currentTimeMillis()
-        if (now - lastRebindAt < minRebindIntervalMillis) {
-            if (code == CODE_MISMATCH) onSessionEvent(SessionEvent.DeviceMismatch)
-            return first
+        val shouldRetry = synchronized(rebindLock) {
+            // Another concurrent request already rebound the fingerprint after our first attempt started.
+            if (rebindEpoch != epochBefore) {
+                lastRebindSucceeded
+            } else {
+                val now = System.currentTimeMillis()
+                if (now - lastRebindAt < minRebindIntervalMillis) {
+                    false
+                } else {
+                    lastRebindAt = now
+                    val rebound = runCatching { rebind() }.getOrDefault(false)
+                    lastRebindSucceeded = rebound
+                    rebindEpoch++
+                    rebound
+                }
+            }
         }
-        lastRebindAt = now
-        val rebound = runCatching { rebind() }.getOrDefault(false)
-        if (!rebound) {
+        if (!shouldRetry) {
             if (code == CODE_MISMATCH) onSessionEvent(SessionEvent.DeviceMismatch)
             return first
         }

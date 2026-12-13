@@ -110,14 +110,14 @@ class SignInUseCase(
 
         session.setStep(SignInStep.Verifying)
         val serverSession = api.session()
-        val serverAddress = serverSession.getAsJsonObject("user")?.get("address")?.takeIf { !it.isJsonNull }?.asString
+        val user = serverSession.get("user")?.takeIf { it.isJsonObject }?.asJsonObject
+        val serverAddress = user?.get("address")?.takeIf { it.isJsonPrimitive }?.asString
         if (serverAddress != address) return failure("SESSION_MISMATCH", "The dashboard session does not belong to the connected wallet")
-        val user = serverSession.getAsJsonObject("user")
         val result = SessionProfile(
             address = address,
-            email = user.str("email") ?: profile?.email,
-            firstName = user.str("first_name") ?: profile?.firstName,
-            lastName = user.str("last_name") ?: profile?.lastName,
+            email = user?.str("email") ?: profile?.email,
+            firstName = user?.str("first_name") ?: profile?.firstName,
+            lastName = user?.str("last_name") ?: profile?.lastName,
             vendor = vendor,
             fingerprint = binder.lastFingerprint,
         )

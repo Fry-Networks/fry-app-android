@@ -74,7 +74,7 @@ class BleScanner @Inject constructor(
 
         awaitClose {
             timeoutJob.cancel()
-            scanner.stopScan(callback)
+            runCatching { scanner.stopScan(callback) }
         }
     }
 

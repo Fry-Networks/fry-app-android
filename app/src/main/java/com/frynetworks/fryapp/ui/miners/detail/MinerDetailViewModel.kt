@@ -259,14 +259,15 @@ class MinerDetailViewModel(
     private fun runAction(successMessage: String, block: suspend () -> Unit) {
         if (local.value.busy) return
         if (session.state.value !is SessionState.SignedIn) return
-        local.update { it.copy(busy = true, actionError = null) }
+        local.update { it.copy(busy = true, actionError = null, actionMessage = null) }
         viewModelScope.launch {
             try {
                 block()
-                runCatching { miners.refreshDetail(minerKey) }
+                safely { miners.refreshDetail(minerKey) }
                 local.update { it.copy(busy = false, dialog = null, actionMessage = it.actionMessage ?: successMessage) }
                 refreshAfterAction()
             } catch (e: CancellationException) {
+                local.update { it.copy(busy = false) }
                 throw e
             } catch (e: Exception) {
                 local.update { it.copy(busy = false, actionError = e.toUiError()) }
@@ -274,8 +275,16 @@ class MinerDetailViewModel(
         }
     }
 
+    private suspend fun <T> safely(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
     private suspend fun refreshAfterAction() {
-        val detail = runCatching { miners.refreshDetail(minerKey) }.getOrNull() ?: return
+        val detail = safely { miners.refreshDetail(minerKey) } ?: return
         val withdrawable = loadWithdrawable(detail)
         local.update { it.copy(withdrawable = withdrawable) }
     }

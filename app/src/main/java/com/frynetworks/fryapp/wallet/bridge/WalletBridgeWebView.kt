@@ -31,6 +31,7 @@ import com.frynetworks.fryapp.wallet.WalletVendor
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
@@ -268,19 +269,26 @@ class WalletBridgeWebView @Inject constructor(
     }
 
     private suspend fun ensureReady() {
-        if (webView == null) throw BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached")
-        try {
-            withTimeout(READY_TIMEOUT_MS) { ready.await() }
-        } catch (e: TimeoutCancellationException) {
-            throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet bridge did not become ready")
-        }
+        awaitPageReady()
         initMutex.withLock {
             if (!initialized) {
+                // Re-check readiness inside the lock in case a renderer crash replaced the WebView
+                // while we waited to acquire initMutex.
+                awaitPageReady()
                 val epoch = resets
                 // Failed, timed out or cancelled: the flag stays false, so the next call sends init again.
                 call("init", mapOf("algodServer" to DashboardConfig.ALGOD_URL, "stub" to stubMode), 15_000L, skipReady = true)
                 if (resets == epoch) initialized = true
             }
+        }
+    }
+
+    private suspend fun awaitPageReady() {
+        if (webView == null) throw BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached")
+        try {
+            withTimeout(READY_TIMEOUT_MS) { ready.await() }
+        } catch (e: TimeoutCancellationException) {
+            throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet bridge did not become ready")
         }
     }
 
@@ -302,11 +310,26 @@ class WalletBridgeWebView @Inject constructor(
         return try {
             withTimeout(timeoutMs) { deferred.await() } ?: JsonObject()
         } catch (e: TimeoutCancellationException) {
-            pending.remove(id)
-            mainHandler.post { webView?.evaluateJavascript(BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(UUID.randomUUID().toString(), "cancel", mapOf("id" to id))), null) }
+            cancelPendingOnPage(id)
             throw BridgeException(BridgeErrorCode.TIMEOUT, "The wallet did not answer in time ($method)")
+        } catch (e: CancellationException) {
+            // Only connect/signTxns register cancellable timers in bridge.mjs; pending itself is always cleaned in finally.
+            if (method == "connect" || method == "signTxns") cancelPendingOnPage(id)
+            throw e
         } finally {
+            pending.remove(id, deferred)
             signing -= id
+        }
+    }
+
+    private fun cancelPendingOnPage(id: String) {
+        if (pending.remove(id) != null) {
+            mainHandler.post {
+                webView?.evaluateJavascript(
+                    BridgeProtocol.dispatchScript(BridgeProtocol.encodeRequest(UUID.randomUUID().toString(), "cancel", mapOf("id" to id))),
+                    null,
+                )
+            }
         }
     }
 
@@ -326,8 +349,15 @@ class WalletBridgeWebView @Inject constructor(
     }
 
     override suspend fun disconnect() {
-        runCatching { call("disconnect", emptyMap(), 10_000L) }
-        currentVendor = null
+        try {
+            call("disconnect", emptyMap(), 10_000L)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Best-effort wallet disconnect.
+        } finally {
+            currentVendor = null
+        }
     }
 
     override suspend fun buildPayment(sender: String, receiver: String, amountMicro: Long, noteUtf8: String?): String =
@@ -342,19 +372,31 @@ class WalletBridgeWebView @Inject constructor(
     override suspend fun signTxns(groups: List<List<TxnToSign>>): List<List<String?>> {
         val params = mapOf("groups" to groups.map { g -> g.map { mapOf("txnB64" to it.txnB64, "sign" to it.sign) } })
         val r = call("signTxns", params, SIGN_TIMEOUT_MS)
-        val arr = r.getAsJsonArray("signedB64") ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no signatures")
-        return arr.map { g -> g.asJsonArray.map { e -> if (e.isJsonNull) null else e.asString } }
+        val arr = r.get("signedB64")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned no signatures")
+        return arr.map { g ->
+            val group = g.takeIf { it.isJsonArray }?.asJsonArray
+                ?: throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned malformed signature group")
+            group.map { e ->
+                when {
+                    e.isJsonNull -> null
+                    e.isJsonPrimitive -> e.asString
+                    else -> throw BridgeException(BridgeErrorCode.UNKNOWN, "Bridge returned malformed signature entry")
+                }
+            }
+        }
     }
 
     override suspend fun submit(signedB64: List<String>, waitRounds: Int): List<String> {
         val r = call("submit", mapOf("signedB64" to signedB64, "waitRounds" to waitRounds), 90_000L)
-        return r.getAsJsonArray("txIds")?.map { it.asString } ?: emptyList()
+        val arr = r.get("txIds")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        return arr.mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString }
     }
 
     override suspend fun decodeTxn(txnB64: String): TxnSummary {
         val r = call("decodeTxn", mapOf("txnB64" to txnB64), 15_000L)
-        fun s(k: String) = r.get(k)?.takeIf { !it.isJsonNull }?.asString
-        fun l(k: String) = r.get(k)?.takeIf { !it.isJsonNull }?.asLong
+        fun s(k: String) = r.get(k)?.takeIf { it.isJsonPrimitive }?.asString
+        fun l(k: String) = r.get(k)?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asLong }.getOrNull() }
         return TxnSummary(s("type") ?: "unknown", s("sender"), s("receiver"), l("amount"), l("assetId"), s("note"), s("txId"))
     }
 

@@ -65,11 +65,13 @@ class RewardsRepositoryImpl(
         }
 
     override suspend fun refreshAssetTotals(): AssetTotalsResponse {
-        requireAddress()
+        val address = requireAddress()
         val element = calls.execute { api.assetTotals(jsonBody { }.toJsonRequestBody()) }
         val totals = calls.parse(element, AssetTotalsResponse::class.java)
         totals.serverTime?.let(onServerTime)
-        totalsDao.upsert(AssetTotalsCacheEntity(id = AssetTotalsCacheEntity.SINGLETON_ID, json = element.toString(), fetchedAt = now()))
+        if (sessionAddress() == address) {
+            totalsDao.upsert(AssetTotalsCacheEntity(id = AssetTotalsCacheEntity.SINGLETON_ID, json = element.toString(), fetchedAt = now()))
+        }
         return totals
     }
 
@@ -81,10 +83,12 @@ class RewardsRepositoryImpl(
     override suspend fun refreshSummaries(minerKeys: List<String>): Map<String, RewardSummary> {
         val keys = minerKeys.filter { it.isNotBlank() }.distinct()
         if (keys.isEmpty()) return emptyMap()
-        requireAddress()
+        val address = requireAddress()
         val merged = LinkedHashMap<String, RewardSummary>()
         for (chunk in keys.chunked(SUMMARY_CHUNK)) {
+            if (sessionAddress() != address) return merged
             val element = calls.execute { api.rewardSummaryBatch(jsonBody { "miner_keys" to chunk }.toJsonRequestBody()) }
+            if (sessionAddress() != address) return merged
             val summaries = DashboardCalls.objectOrNull(DashboardCalls.objectOrNull(element)?.get("summaries")) ?: continue
             val stamp = now()
             val rows = ArrayList<RewardSummaryCacheEntity>(summaries.size())
@@ -95,18 +99,20 @@ class RewardsRepositoryImpl(
                 merged[key] = summary
                 rows += RewardSummaryCacheEntity(minerKey = key, json = value.toString(), fetchedAt = stamp)
             }
-            if (rows.isNotEmpty()) summaryDao.upsertAll(rows)
+            if (rows.isNotEmpty() && sessionAddress() == address) summaryDao.upsertAll(rows)
         }
         return merged
     }
 
     override suspend fun refreshSummary(minerKey: String): RewardSummary? {
-        requireAddress()
+        val address = requireAddress()
         val element = calls.execute { api.rewardSummary(jsonBody { "miner_key" to minerKey }.toJsonRequestBody()) }
         val summaryElement = DashboardCalls.objectOrNull(element)?.get("summary")?.takeIf { it.isJsonObject } ?: return null
         val summary = calls.parse(summaryElement, RewardSummary::class.java)
         summary.serverTime?.let(onServerTime)
-        summaryDao.upsertAll(listOf(RewardSummaryCacheEntity(minerKey = minerKey, json = summaryElement.toString(), fetchedAt = now())))
+        if (sessionAddress() == address) {
+            summaryDao.upsertAll(listOf(RewardSummaryCacheEntity(minerKey = minerKey, json = summaryElement.toString(), fetchedAt = now())))
+        }
         return summary
     }
 

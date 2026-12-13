@@ -111,6 +111,7 @@ class ProvisionViewModel @Inject constructor(
     val boardKeyCheck = _boardKeyCheck.asStateFlow()
 
     private var boardKeyCheckJob: Job? = null
+    private var provisionJob: Job? = null
 
     private var holdsInhibitor = false
 
@@ -142,7 +143,16 @@ class ProvisionViewModel @Inject constructor(
         val checker = services.keyChecker ?: return
         keyCheckJob?.cancel()
         _keyCheck.value = KeyCheckUi.Checking(minerKey)
-        keyCheckJob = viewModelScope.launch { _keyCheck.value = KeyCheckUi.Done(minerKey, checker.check(minerKey)) }
+        keyCheckJob = viewModelScope.launch {
+            val result = try {
+                checker.check(minerKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                KeyCheckResult.Unverifiable(null, e.message ?: "Could not check this key with the dashboard.")
+            }
+            _keyCheck.value = KeyCheckUi.Done(minerKey, result)
+        }
     }
 
     fun clearKeyCheck() {
@@ -162,7 +172,16 @@ class ProvisionViewModel @Inject constructor(
         if ((current as? KeyCheckUi.Checking)?.minerKey == boardKey || (current as? KeyCheckUi.Done)?.minerKey == boardKey) return
         boardKeyCheckJob?.cancel()
         _boardKeyCheck.value = KeyCheckUi.Checking(boardKey)
-        boardKeyCheckJob = viewModelScope.launch { _boardKeyCheck.value = KeyCheckUi.Done(boardKey, checker.check(boardKey)) }
+        boardKeyCheckJob = viewModelScope.launch {
+            val result = try {
+                checker.check(boardKey)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                KeyCheckResult.Unverifiable(null, e.message ?: "Could not check this key with the dashboard.")
+            }
+            _boardKeyCheck.value = KeyCheckUi.Done(boardKey, result)
+        }
     }
 
     fun submit(address: String, transport: String, ssid: String, pass: String, wallet: String) =
@@ -208,8 +227,13 @@ class ProvisionViewModel @Inject constructor(
         boardKeyCheckJob?.cancel()
         _boardKeyCheck.value = KeyCheckUi.Idle
 
+        provisionJob?.cancel()
         _state.value = ProvisionUiState.InProgress("Connecting...")
-        viewModelScope.launch {
+        provisionJob = viewModelScope.launch {
+            fun isTerminal(): Boolean = when (_state.value) {
+                is ProvisionUiState.Success, is ProvisionUiState.Error, is ProvisionUiState.Handoff -> true
+                else -> false
+            }
             // Any throw from a provisioner flow (SecurityException, GATT/network failures,
             // parse errors) becomes an Error state; an uncaught one here kills the process.
             try {
@@ -284,6 +308,7 @@ class ProvisionViewModel @Inject constructor(
                     bleProvisioner.provision(address, ssid, pass, wallet, ownerKey)
                 }
                 flow.collect { event ->
+                    if (isTerminal()) return@collect
                     when (event) {
                         is ProvisionEvent.DeviceInfo -> {
                             minerKey = event.info.minerKey
@@ -339,6 +364,7 @@ class ProvisionViewModel @Inject constructor(
                     wifiProvisioner.provision(address, ssid, pass, wallet, ownerKey, setupCode)
                 }
                 flow.collect { event ->
+                    if (isTerminal()) return@collect
                     when (event) {
                         is SoftApEvent.Info -> {
                             caps = event.info.capabilities()
