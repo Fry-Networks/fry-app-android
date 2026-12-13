@@ -222,8 +222,9 @@ class BleProvisioner @Inject constructor(
             val retried = AtomicBoolean(false)
             val held = AtomicReference<ProvisionEvent.Failed?>(null)
             val first = GattSession(device) { event ->
+                if (retried.get()) return@GattSession
                 if (bondedAtStart && event is ProvisionEvent.Failed) {
-                    if (!retried.get()) held.compareAndSet(null, event) // the first reason is the telling one
+                    held.compareAndSet(null, event) // the first reason is the telling one
                 } else {
                     trySend(event)
                 }
@@ -271,7 +272,10 @@ class BleProvisioner @Inject constructor(
         private val device: BluetoothDevice,
         private val emit: (ProvisionEvent) -> Unit,
     ) {
-        private var gatt: BluetoothGatt? = null
+        private val gatt = AtomicReference<BluetoothGatt?>(null)
+        private val closed = AtomicBoolean(false)
+        @Volatile private var connecting = false
+        @Volatile private var retiredGatt: BluetoothGatt? = null
         @Volatile private var connectResult = CompletableDeferred<GattOpResult<Unit>>()
         @Volatile private var servicesResult: CompletableDeferred<GattOpResult<Unit>>? = null
         @Volatile private var mtuResult: CompletableDeferred<GattOpResult<Unit>>? = null
@@ -294,11 +298,22 @@ class BleProvisioner @Inject constructor(
         private val readResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<ByteArray>>>()
         private val writeResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
         private val descriptorResults = ConcurrentHashMap<UUID, CompletableDeferred<GattOpResult<Unit>>>()
+        private val terminalClaimed = AtomicBoolean(false)
         private val terminal = CompletableDeferred<Unit>()
         @Volatile private var connectCompleted = false
 
+        private fun isCurrentGatt(g: BluetoothGatt): Boolean {
+            if (closed.get() || g === retiredGatt) return false
+            val current = gatt.get()
+            if (current != null) return current === g
+            // connectGatt() may invoke onConnectionStateChange synchronously before returning;
+            // adopt `g` only while connectOnce() is actively issuing connectGatt().
+            return connecting && gatt.compareAndSet(null, g)
+        }
+
         private val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                if (!isCurrentGatt(g)) return
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     connectCompleted = true
                     if (!connectResult.isCompleted) connectResult.complete(GattOpResult(status, Unit))
@@ -306,24 +321,28 @@ class BleProvisioner @Inject constructor(
                     if (!connectResult.isCompleted) {
                         connectResult.complete(GattOpResult(status, null))
                     } else if (connectCompleted) {
-                        if (terminal.complete(Unit)) {
+                        if (terminalClaimed.compareAndSet(false, true)) {
                             emit(if (committed) ProvisionEvent.Handoff else ProvisionEvent.Failed("GATT disconnected: status=$status"))
+                            terminal.complete(Unit)
                         }
                     }
                 }
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                if (!isCurrentGatt(g)) return
                 servicesResult?.let { if (!it.isCompleted) it.complete(GattOpResult(status, Unit)) }
             }
 
             override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                if (!isCurrentGatt(g)) return
                 if (status == BluetoothGatt.GATT_SUCCESS) negotiatedMtu = mtu
                 mtuResult?.let { if (!it.isCompleted) it.complete(GattOpResult(status, Unit)) }
             }
 
             @Suppress("DEPRECATION")
             override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (!isCurrentGatt(g)) return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
                 readResults.remove(characteristic.uuid)?.complete(GattOpResult(status, characteristic.value))
             }
@@ -334,10 +353,12 @@ class BleProvisioner @Inject constructor(
                 value: ByteArray,
                 status: Int,
             ) {
+                if (!isCurrentGatt(g)) return
                 readResults.remove(characteristic.uuid)?.complete(GattOpResult(status, value))
             }
 
             override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (!isCurrentGatt(g)) return
                 if (characteristic.uuid == FryGattContract.CHAR_WALLET && status == BluetoothGatt.GATT_SUCCESS && !pendingWalletLongWrite) {
                     committed = true
                 }
@@ -345,6 +366,7 @@ class BleProvisioner @Inject constructor(
             }
 
             override fun onReliableWriteCompleted(g: BluetoothGatt, status: Int) {
+                if (!isCurrentGatt(g)) return
                 if (pendingWalletLongWrite && status == BluetoothGatt.GATT_SUCCESS) {
                     committed = true
                 }
@@ -352,16 +374,19 @@ class BleProvisioner @Inject constructor(
             }
 
             override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                if (!isCurrentGatt(g)) return
                 descriptorResults.remove(descriptor.characteristic.uuid)?.complete(GattOpResult(status, Unit))
             }
 
             @Suppress("DEPRECATION")
             override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+                if (!isCurrentGatt(g)) return
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
                 handleNotification(characteristic.uuid, characteristic.value)
             }
 
             override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+                if (!isCurrentGatt(g)) return
                 handleNotification(characteristic.uuid, value)
             }
 
@@ -381,13 +406,11 @@ class BleProvisioner @Inject constructor(
                 ) {
                     return
                 }
+                val isTerminal = decoded.state == ProvState.CONNECTED || decoded.state == ProvState.ERROR
+                if (isTerminal) terminalClaimed.set(true)
                 lastState = decoded.state
                 emit(ProvisionEvent.StatusUpdate(decoded))
-                if (decoded.state == ProvState.CONNECTED ||
-                    decoded.state == ProvState.ERROR
-                ) {
-                    if (!terminal.isCompleted) terminal.complete(Unit)
-                }
+                if (isTerminal) terminal.complete(Unit)
             }
         }
 
@@ -397,8 +420,11 @@ class BleProvisioner @Inject constructor(
             var connectOutcome = connectOnce()
             if (connectOutcome.status == GATT_ERROR_133) {
                 Log.w(TAG, "connectGatt status 133, retrying once")
-                runCatching { gatt?.close() }
+                val stale = gatt.getAndSet(null)
+                retiredGatt = stale
+                runCatching { stale?.close() }
                 delay(LINK_SETTLE_MS)
+                connectCompleted = false
                 connectResult = CompletableDeferred()
                 connectOutcome = connectOnce()
             }
@@ -414,7 +440,7 @@ class BleProvisioner @Inject constructor(
             val discovered = withRetry133 {
                 val deferred = CompletableDeferred<GattOpResult<Unit>>()
                 servicesResult = deferred
-                gatt?.discoverServices()
+                gatt.get()?.discoverServices()
                 awaitOp(deferred)
             }
             if (discovered.status != BluetoothGatt.GATT_SUCCESS) {
@@ -426,7 +452,7 @@ class BleProvisioner @Inject constructor(
             withRetry133 {
                 val deferred = CompletableDeferred<GattOpResult<Unit>>()
                 mtuResult = deferred
-                if (gatt?.requestMtu(FryGattContract.REQUESTED_MTU) != true) {
+                if (gatt.get()?.requestMtu(FryGattContract.REQUESTED_MTU) != true) {
                     deferred.complete(GattOpResult(GATT_CALL_REJECTED, null))
                 }
                 awaitOp(deferred)
@@ -481,7 +507,7 @@ class BleProvisioner @Inject constructor(
             // The board accepts ON only on an encrypted link (OFF on any), so ON goes out after the
             // pairing above, or after one of its own when there was no key step to pair for.
             if (olostepOptIn != null &&
-                gatt?.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(FryGattContract.CHAR_OLOSTEP_OPT_IN) != null
+                gatt.get()?.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(FryGattContract.CHAR_OLOSTEP_OPT_IN) != null
             ) {
                 var send = true
                 if (olostepOptIn && keySteps.isEmpty()) {
@@ -525,9 +551,18 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun connectOnce(): GattOpResult<Unit> {
-            val connected = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
-                ?: return GattOpResult(GATT_CALL_REJECTED, null)
-            gatt = connected
+            connecting = true
+            val connected = try {
+                device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            } finally {
+                connecting = false
+            } ?: return GattOpResult(GATT_CALL_REJECTED, null)
+            if (closed.get()) {
+                gatt.getAndSet(null)
+                runCatching { connected.close() }
+                return GattOpResult(GATT_CALL_REJECTED, null)
+            }
+            gatt.compareAndSet(null, connected)
             return withTimeoutOrNull(OP_TIMEOUT_MS) { connectResult.await() } ?: GattOpResult(GATT_TIMEOUT, null)
         }
 
@@ -547,7 +582,7 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun readChar(uuid: UUID): ByteArray? {
-            val g = gatt ?: return null
+            val g = gatt.get() ?: return null
             val characteristic = g.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return null
             return opMutex.withLock {
                 suspend fun attempt(): GattOpResult<ByteArray> {
@@ -574,7 +609,7 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun writeChar(uuid: UUID, value: ByteArray): Boolean {
-            val g = gatt ?: return false
+            val g = gatt.get() ?: return false
             val characteristic = g.getService(FryGattContract.SERVICE_FRY)?.getCharacteristic(uuid) ?: return false
             // A single ATT Write Request carries at most MTU-3 bytes. Android does not promise to
             // fragment an oversized value for us, so if the peripheral refused our MTU bump the
@@ -695,7 +730,7 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         private suspend fun enableStatusNotifications() {
-            val g = gatt ?: return
+            val g = gatt.get() ?: return
             val characteristic = g.getService(FryGattContract.SERVICE_FRY)
                 ?.getCharacteristic(FryGattContract.CHAR_STATUS) ?: return
             val cccd = characteristic.getDescriptor(FryGattContract.CCCD) ?: return
@@ -722,7 +757,8 @@ class BleProvisioner @Inject constructor(
 
         @SuppressLint("MissingPermission")
         fun close() {
-            runCatching { gatt?.close() }
+            closed.set(true)
+            runCatching { gatt.getAndSet(null)?.close() }
         }
     }
 
