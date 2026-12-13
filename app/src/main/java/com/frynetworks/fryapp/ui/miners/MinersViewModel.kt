@@ -20,6 +20,7 @@ import com.frynetworks.fryapp.ui.common.UiError
 import com.frynetworks.fryapp.ui.common.toUiError
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -112,6 +113,7 @@ class MinersViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val local = MutableStateFlow(Local())
+    private var refreshJob: Job? = null
 
     val uiState: StateFlow<MinersUiState> = combine(
         miners.observeMiners(),
@@ -145,7 +147,11 @@ class MinersViewModel @Inject constructor(
         viewModelScope.launch {
             session.state.collect { state ->
                 if (state is SessionState.SignedIn && local.value.lastRefreshAt == null) refresh()
-                if (state is SessionState.SignedOut) local.update { it.copy(loaded = false, lastRefreshAt = null, error = null) }
+                if (state is SessionState.SignedOut) {
+                    refreshJob?.cancel()
+                    refreshJob = null
+                    local.update { it.copy(isRefreshing = false, loaded = false, lastRefreshAt = null, error = null) }
+                }
             }
         }
     }
@@ -162,11 +168,13 @@ class MinersViewModel @Inject constructor(
         if (local.value.isRefreshing) return
         if (session.state.value !is SessionState.SignedIn) return
         local.update { it.copy(isRefreshing = true, error = null) }
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             try {
                 miners.refresh()
                 local.update { it.copy(isRefreshing = false, loaded = true, lastRefreshAt = clock.nowMillis()) }
             } catch (e: CancellationException) {
+                local.update { it.copy(isRefreshing = false) }
                 throw e
             } catch (e: Exception) {
                 local.update { it.copy(isRefreshing = false, loaded = true, error = e.toUiError()) }
@@ -201,7 +209,9 @@ class MinersViewModel @Inject constructor(
             SessionEvent.DeviceMismatch -> ErrorCopy.forCode("DEVICE_MISMATCH")
             SessionEvent.SignedOut -> return
         }
-        // Fall back to the inline sign-in: forget the local session and the dashboard caches.
+        // Fall back to the inline sign-in: stop any in-flight refresh, then forget the local session and dashboard caches.
+        refreshJob?.cancel()
+        refreshJob = null
         session.clear()
         runCatching { miners.clearCache() }
         runCatching { rewards.clearCache() }

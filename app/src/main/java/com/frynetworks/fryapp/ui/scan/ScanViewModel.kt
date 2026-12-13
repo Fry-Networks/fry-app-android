@@ -10,6 +10,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -107,16 +108,18 @@ class ScanViewModel @Inject constructor(
                         addResult(ScanUiDevice(label = ssid, address = ssid, transport = Transport.SOFTAP))
                     }
             }
-            listOfNotNull(bleJob, wifiJob).joinAll()
-            _scanning.value = false
-            _hasScanned.value = true
+            try {
+                listOfNotNull(bleJob, wifiJob).joinAll()
+                _hasScanned.value = true
+            } finally {
+                _scanning.value = false
+            }
         }
     }
 
     private fun addResult(device: ScanUiDevice) {
-        val current = _results.value
-        if (current.none { it.address == device.address && it.transport == device.transport }) {
-            _results.value = current + device
+        _results.update { current ->
+            if (current.none { it.address == device.address && it.transport == device.transport }) current + device else current
         }
     }
 

@@ -82,9 +82,11 @@ class MinerRepositoryImpl(
 
     override suspend fun refresh() {
         val address = requireAddress()
+        fun stillOwner(): Boolean = sessionAddress() == address
 
         // 1. list -> remote_miners (upsert, then trim stale keys — no empty window for observers)
         val list = calls.call(MinerListResponse::class.java) { api.listDevices(jsonBody { "address" to address }.toJsonRequestBody()) }
+        if (!stillOwner()) return
         val fetchedAt = now()
         val rows = list.minerKeys.mapNotNull { RemoteMinerEntity.from(it, fetchedAt) }.distinctBy { it.minerKey }
         if (rows.isEmpty()) {
@@ -97,9 +99,11 @@ class MinerRepositoryImpl(
 
         // 2. batch details, <=200 keys per call, sequential
         for (chunk in keys.chunked(BATCH_CHUNK)) {
+            if (!stillOwner()) return
             val batch = calls.call(BatchDevicesResponse::class.java) {
                 api.batchDevices(jsonBody { "miner_keys" to chunk }.toJsonRequestBody())
             }
+            if (!stillOwner()) return
             val stamp = now()
             val cached = batch.devices.mapNotNull { (key, detail) ->
                 val raw = detail.raw ?: return@mapNotNull null
@@ -109,15 +113,24 @@ class MinerRepositoryImpl(
         }
 
         // 3. reward summaries (<=50 per call, chunked by RewardsRepository) and 4. asset totals
+        if (!stillOwner()) return
         if (keys.isNotEmpty()) rewards.refreshSummaries(keys)
+        if (!stillOwner()) return
         rewards.refreshAssetTotals()
 
         // 5. fleet counts (503 -> null, not an error)
-        fleet.value = fetchFleetSummary(address)
+        if (!stillOwner()) return
+        val nextFleet = fetchFleetSummary(address)
+        if (!stillOwner()) return
+        fleet.value = nextFleet
 
         // 6. hardware verification, hardware families only
         val hardwareKeys = keys.filter { it.substringBefore('-') in MinerFamily.hardwareMacPrefixes }
-        if (hardwareKeys.isNotEmpty()) hardware.value = hardwareStatus(hardwareKeys)
+        if (hardwareKeys.isNotEmpty()) {
+            val nextHardware = hardwareStatus(hardwareKeys)
+            if (!stillOwner()) return
+            hardware.value = nextHardware
+        }
     }
 
     private suspend fun fetchFleetSummary(address: String): FleetSummary? {
@@ -144,7 +157,9 @@ class MinerRepositoryImpl(
         }
         val detail = response.device
             ?: throw DashboardException(DashboardErrorCodes.DEVICE_NOT_FOUND, "Device not found", httpStatus = 200)
-        detailDao.upsert(MinerDetailCacheEntity(minerKey = minerKey, json = (detail.raw ?: JsonObject()).toString(), fetchedAt = now()))
+        if (sessionAddress() == address) {
+            detailDao.upsert(MinerDetailCacheEntity(minerKey = minerKey, json = (detail.raw ?: JsonObject()).toString(), fetchedAt = now()))
+        }
         return detail
     }
 
