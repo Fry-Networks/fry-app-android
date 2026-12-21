@@ -79,6 +79,16 @@ class DevicePlatformCompatTest {
                 "http://frynetworks.com/downloads/fry-app-android.apk"
             )
         )
+        assertFalse(
+            DevicePlatformCompat.isSanctionsSafeDirectApkUrl(
+                "https://github.com/Fry-Networks/../attacker/evil.apk"
+            )
+        )
+        assertFalse(
+            DevicePlatformCompat.isSanctionsSafeDirectApkUrl(
+                "https://github.com/Fry-Networks/%2e%2e/attacker/evil.apk"
+            )
+        )
     }
 
     @Test

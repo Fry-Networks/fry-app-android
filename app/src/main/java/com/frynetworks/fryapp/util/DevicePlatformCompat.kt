@@ -63,8 +63,13 @@ object DevicePlatformCompat {
         if (uri.userInfo != null) return false
         val host = uri.host?.lowercase(Locale.US) ?: return false
         if (host !in ALLOWED_DIRECT_APK_HOSTS) return false
-        val path = uri.path ?: return false
-        if (host == "github.com" && !path.startsWith("/Fry-Networks/")) return false
-        return path.endsWith(".apk", ignoreCase = true)
+        val rawPath = uri.rawPath ?: return false
+        if (rawPath.contains("..") || rawPath.contains("%2e", ignoreCase = true) || rawPath.contains("\\")) {
+            return false
+        }
+        val normalizedPath = uri.normalize().path ?: return false
+        if (normalizedPath.contains("..")) return false
+        if (host == "github.com" && !normalizedPath.startsWith("/Fry-Networks/")) return false
+        return normalizedPath.endsWith(".apk", ignoreCase = true)
     }
 }
