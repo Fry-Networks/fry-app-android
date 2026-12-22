@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.util.AndroidRuntimeException
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
@@ -86,6 +87,8 @@ class WalletBridgeWebView @Inject constructor(
 
     @VisibleForTesting
     internal var clock: () -> Long = System::currentTimeMillis
+    @VisibleForTesting
+    internal var webViewFactory: (Context) -> WebView = { WebView(it) }
     @Volatile private var currentVendor: WalletVendor? = null
     @Volatile var stubMode: Boolean = false
 
@@ -95,6 +98,33 @@ class WalletBridgeWebView @Inject constructor(
 
     /** Moves on after every renderer crash, once the dead WebView is reset: the host view re-attaches a fresh one. */
     val generation: StateFlow<Int> = _generation.asStateFlow()
+
+    private val _webViewUnavailable = MutableStateFlow(false)
+
+    /** True when the device lacks a working system WebView provider (e.g. bare WebView-less AOSP image). */
+    val webViewUnavailable: StateFlow<Boolean> = _webViewUnavailable.asStateFlow()
+
+    /**
+     * Defensive wrapper around [attach] for AOSP ROMs or environments without a system WebView
+     * provider (where constructing [WebView] throws `WebViewFactory$MissingWebViewPackageException`,
+     * an [AndroidRuntimeException], or [UnsatisfiedLinkError]). Normal devices with a system
+     * WebView behave identically to [attach]; WebView-less environments set [webViewUnavailable]
+     * and return null instead of crashing on cold start.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    fun attachOrNull(): WebView? {
+        return try {
+            attach().also { _webViewUnavailable.value = false }
+        } catch (e: AndroidRuntimeException) {
+            Log.w(TAG, "System WebView unavailable; wallet signing bridge disabled (${e.javaClass.simpleName}: ${e.message})")
+            _webViewUnavailable.value = true
+            null
+        } catch (e: UnsatisfiedLinkError) {
+            Log.w(TAG, "System WebView native library unavailable; wallet signing bridge disabled (${e.message})")
+            _webViewUnavailable.value = true
+            null
+        }
+    }
 
     /** Creates (once) and returns the WebView; must be called on the main thread by the host view. */
     @SuppressLint("SetJavaScriptEnabled")
@@ -106,7 +136,7 @@ class WalletBridgeWebView @Inject constructor(
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
             .build()
-        val wv = WebView(context)
+        val wv = webViewFactory(context)
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -308,7 +338,14 @@ class WalletBridgeWebView @Inject constructor(
 
     private suspend fun awaitPageReady() {
         val currentReady = synchronized(stateLock) {
-            if (webView == null) throw BridgeException(BridgeErrorCode.BRIDGE_RESET, "The wallet bridge is not attached")
+            if (webView == null) {
+                val msg = if (_webViewUnavailable.value) {
+                    "System WebView is unavailable on this device"
+                } else {
+                    "The wallet bridge is not attached"
+                }
+                throw BridgeException(BridgeErrorCode.BRIDGE_RESET, msg)
+            }
             ready
         }
         withTimeoutOrNull(READY_TIMEOUT_MS) { currentReady.await() }
