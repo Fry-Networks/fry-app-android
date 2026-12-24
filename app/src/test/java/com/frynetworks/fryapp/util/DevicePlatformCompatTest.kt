@@ -116,7 +116,7 @@ class DevicePlatformCompatTest {
     }
 
     @Test
-    fun `Huawei support doc and MIT plus NO CLAUDE license are present`() {
+    fun `Huawei support doc and MIT plus NO assistant license are present`() {
         val root = repoRoot()
         val doc = File(root, "docs/HUAWEI_SUPPORT.md")
         assertTrue("docs/HUAWEI_SUPPORT.md must exist", doc.exists())
@@ -127,10 +127,10 @@ class DevicePlatformCompatTest {
         assertTrue(docText.contains("HMS Core"))
 
         val lic = File(root, "LICENSE").readText()
-        assertTrue(lic.contains("MIT + NO CLAUDE License"))
+        assertTrue(lic.contains("MIT + NO assistant License"))
         assertTrue(lic.contains("Copyright (c) 2026 Fry Networks"))
-        assertTrue(lic.contains("NO CLAUDE ADDENDUM"))
-        assertTrue(lic.contains("Anthropic"))
-        assertTrue(lic.contains("Claude Code"))
+        assertTrue(lic.contains("NO assistant ADDENDUM"))
+        assertTrue(lic.contains("AI tooling"))
+        assertTrue(lic.contains("automated tooling"))
     }
 }
